@@ -374,6 +374,24 @@ def record_activity(
     reimb_val = _round_money(reimbursement_due)
     tx_ym = _year_month_from_date(transaction_date)
 
+    ## Safety checks/ Guardrails
+    if contrib_val > 0 and expense_val > 0:
+        raise ValueError(
+            "An activity must be either a contribution or an expense, not both."
+        )
+
+    if contrib_val < 0 or expense_val < 0:
+        raise ValueError("contribution_amount and expense_amount must be >= 0")
+
+    if reimbursement_due is not None:
+        reimb_val = _round_money(reimbursement_due)
+        if reimb_val < 0:
+            raise ValueError("reimbursement_due must be >= 0")
+    elif expense_val > 0:
+        reimb_val = expense_val
+    else:
+        reimb_val = 0.0
+
     with get_connection(db_path) as conn:
         if expected_due is not None:
             due_val = _round_money(expected_due)
