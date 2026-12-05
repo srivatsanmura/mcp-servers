@@ -383,7 +383,7 @@ def record_activity(
     if contrib_val < 0 or expense_val < 0:
         raise ValueError("contribution_amount and expense_amount must be >= 0")
 
-    if reimbursement_due is not None:
+    if reimbursement_due is not None and reimbursement_due > 0:
         reimb_val = _round_money(reimbursement_due)
         if reimb_val < 0:
             raise ValueError("reimbursement_due must be >= 0")
