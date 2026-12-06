@@ -82,6 +82,18 @@ def test_contribution_shortfall_and_reimbursement_payment(tmp_path: Path) -> Non
     )
     assert res["contribution_shortfall_recorded"] == 1500.0
 
+    # Second Contribution of 1500 against 3500 due should reset contribution_shortfall to 0
+    res = record_activity(
+        db_path=db_path,
+        transaction_date="2026-04-12",
+        apartment_id="2B",
+        contribution_amount=1500.0,
+        expense_amount=0.0,
+        reimbursement_due=0.0,
+        notes="April remaining contribution",
+    )
+    assert res["contribution_shortfall_recorded"] == 0.0
+
     # record an expense of 1200, which is less than the shortfall, so reimbursement_due should be 1200
     res = record_activity(
         db_path=db_path,

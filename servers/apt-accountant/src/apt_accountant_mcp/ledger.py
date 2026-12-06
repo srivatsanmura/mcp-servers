@@ -2,8 +2,11 @@ from datetime import date
 from pathlib import Path
 import sqlite3
 from typing import Any
+import logging
 
 from .db import get_connection, init_db
+
+logger = logging.getLogger(__name__)
 
 
 def _round_money(value: float) -> float:
@@ -621,6 +624,7 @@ def update_reimbursement_due(
 
     with get_connection(db_path) as conn:
         if row_id is not None:
+            logger.info(f"Looking up monthly_activity row by row_id: {row_id}")
             candidates = [
                 dict(r)
                 for r in conn.execute(
@@ -632,7 +636,9 @@ def update_reimbursement_due(
                     (row_id,),
                 ).fetchall()
             ]
+            logger.info(f"Found {len(candidates)} candidates for row_id {row_id}")
         else:
+            logger.info(f"No row_id provided, filtering by other params")
             clauses: list[str] = []
             params: list[Any] = []
             if apartment_id:
@@ -654,6 +660,7 @@ def update_reimbursement_due(
                 )
 
             where_sql = " AND ".join(clauses)
+            logger.info(f"Looking up monthly_activity row by filters: {where_sql} with params {params}")
             candidates = [
                 dict(r)
                 for r in conn.execute(
@@ -666,6 +673,8 @@ def update_reimbursement_due(
                     params,
                 ).fetchall()
             ]
+
+            logger.info(f"Found {len(candidates)} candidates for filters: {where_sql} with params {params}")
 
         if not candidates:
             return {
@@ -680,6 +689,8 @@ def update_reimbursement_due(
                 "candidates": candidates,
             }
 
+        logger.info(f"Identified one candidate activity - {candidates[0]}")
+
         target = candidates[0]
         target_id = int(target["id"])
         apt_id = str(target["apartmentId"])
@@ -689,6 +700,7 @@ def update_reimbursement_due(
         paid_delta = _round_money(max(0.0, prev_reimb - new_reimb))
 
         if notes is not None:
+            logger.info(f"Updating reimbursement_due and notes for row_id {target_id}: new_reimb={new_reimb}, notes={notes}")
             conn.execute(
                 """
                 UPDATE monthly_activity
@@ -698,6 +710,7 @@ def update_reimbursement_due(
                 (new_reimb, notes, target_id),
             )
         else:
+            logger.info(f"Updating reimbursement_due for row_id {target_id}: new_reimb={new_reimb}")
             conn.execute(
                 """
                 UPDATE monthly_activity
@@ -709,6 +722,7 @@ def update_reimbursement_due(
 
         _ensure_monthly_balance_row(conn, row_ym)
         if paid_delta > 0:
+            logger.info(f"Incrementing total_reimbursements_paid by {paid_delta} for year_month {row_ym}")
             conn.execute(
                 """
                 UPDATE monthly_balance
@@ -719,10 +733,12 @@ def update_reimbursement_due(
                 (paid_delta, row_ym),
             )
 
+        logger.info(f"Reconciling FIFO for apartment_id {apt_id}")
         fifo_result = _reconcile_fifo_in_tx(conn, apartment_id=apt_id)
         earliest_ym = fifo_result["earliest_affected_year_month"]
         cascade_start = min(row_ym, earliest_ym) if earliest_ym else row_ym
 
+        logger.info(f"Refreshing month aggregates and cascading from year_month {cascade_start}")
         _refresh_month_aggregates_and_cascade(
             conn,
             start_year_month=cascade_start,
