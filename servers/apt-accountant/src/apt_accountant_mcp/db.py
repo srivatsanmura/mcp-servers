@@ -1,76 +1,99 @@
-from pathlib import Path
+from __future__ import annotations
+
 import sqlite3
+from pathlib import Path
+
+SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS apartment_dues_scd (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    apartment_id TEXT NOT NULL,
+    monthly_due REAL NOT NULL CHECK (monthly_due >= 0),
+    effective_from TEXT NOT NULL,
+    effective_to TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_dues_scd_apt_period
+    ON apartment_dues_scd (apartment_id, effective_from);
+
+-- Strictly append-only event log: rows are never updated or deleted.
+-- actor_type and actor_ref record whether an entry came from a human, an AI agent,
+-- or an automated ledger process (such as surplus reallocation).
+CREATE TABLE IF NOT EXISTS monthly_activity (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    activity_type TEXT NOT NULL CHECK (
+        activity_type IN ('contribution', 'expense', 'reimbursement', 'reallocation')
+    ),
+    actor_type TEXT NOT NULL DEFAULT 'human' CHECK (
+        actor_type IN ('human', 'agent', 'process')
+    ),
+    actor_ref TEXT,
+    fund_type TEXT NOT NULL DEFAULT 'maintenance' CHECK (
+        fund_type IN ('maintenance', 'special_project', 'corpus')
+    ),
+    project_ref TEXT,
+    transaction_date TEXT NOT NULL,
+    month_year TEXT NOT NULL,
+    apartmentId TEXT NOT NULL,
+    contribution_amount REAL NOT NULL DEFAULT 0.0 CHECK (contribution_amount >= 0),
+    expense_amount REAL NOT NULL DEFAULT 0.0 CHECK (expense_amount >= 0),
+    reimbursement_due REAL NOT NULL DEFAULT 0.0 CHECK (reimbursement_due >= 0),
+    reimbursement_paid REAL NOT NULL DEFAULT 0.0 CHECK (reimbursement_paid >= 0),
+    reallocated_amount REAL NOT NULL DEFAULT 0.0 CHECK (reallocated_amount >= 0),
+    source_row_id INTEGER REFERENCES monthly_activity(row_id),
+    target_row_id INTEGER REFERENCES monthly_activity(row_id),
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_apt_month
+    ON monthly_activity (apartmentId, month_year);
+
+CREATE INDEX IF NOT EXISTS idx_activity_actor
+    ON monthly_activity (actor_type, transaction_date);
+
+CREATE INDEX IF NOT EXISTS idx_activity_fund_type
+    ON monthly_activity (fund_type, month_year);
+
+CREATE INDEX IF NOT EXISTS idx_activity_target_row
+    ON monthly_activity (target_row_id);
+
+CREATE INDEX IF NOT EXISTS idx_activity_source_row
+    ON monthly_activity (source_row_id);
+
+CREATE TABLE IF NOT EXISTS apartment_monthly_balance (
+    month_year TEXT NOT NULL,
+    apartmentId TEXT NOT NULL,
+    expected_due REAL NOT NULL DEFAULT 0.0,
+    total_contributions REAL NOT NULL DEFAULT 0.0,
+    reallocated_in REAL NOT NULL DEFAULT 0.0,
+    shortfall_amount REAL NOT NULL DEFAULT 0.0,
+    surplus_amount REAL NOT NULL DEFAULT 0.0,
+    total_expenses REAL NOT NULL DEFAULT 0.0,
+    total_reimbursement_due REAL NOT NULL DEFAULT 0.0,
+    total_reimbursement_paid REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (month_year, apartmentId)
+);
+
+CREATE TABLE IF NOT EXISTS society_monthly_cashflow (
+    month_year TEXT PRIMARY KEY,
+    opening_cash_balance REAL NOT NULL DEFAULT 0.0,
+    total_contributions REAL NOT NULL DEFAULT 0.0,
+    total_expenses REAL NOT NULL DEFAULT 0.0,
+    total_reimbursements_paid REAL NOT NULL DEFAULT 0.0,
+    closing_cash_balance REAL NOT NULL DEFAULT 0.0,
+    closing_anchored INTEGER NOT NULL DEFAULT 0 CHECK (closing_anchored IN (0, 1))
+);
+"""
 
 
-def get_connection(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
+def get_connection(db_path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
-def init_db(db_path: Path) -> None:
-    with get_connection(db_path) as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS apartment_dues_scd (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                apartmentId TEXT NOT NULL,
-                effective_from TEXT NOT NULL,                 -- YYYY-MM-DD
-                effective_to TEXT,                            -- NULL means currently active
-                monthly_due REAL NOT NULL CHECK (monthly_due >= 0),
-                notes TEXT
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_dues_scd_apt_dates
-                ON apartment_dues_scd (apartmentId, effective_from, effective_to);
-
-            CREATE TABLE IF NOT EXISTS monthly_activity (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                transaction_date TEXT NOT NULL,               -- YYYY-MM-DD
-                apartmentId TEXT NOT NULL,
-                contribution_amount REAL NOT NULL DEFAULT 0.0 CHECK (contribution_amount >= 0),
-                contribution_shortfall REAL NOT NULL DEFAULT 0.0 CHECK (contribution_shortfall >= 0),
-                expense_amount REAL NOT NULL DEFAULT 0.0 CHECK (expense_amount >= 0),
-                reimbursement_due REAL NOT NULL DEFAULT 0.0 CHECK (reimbursement_due >= 0),
-                notes TEXT
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_activity_apt_date
-                ON monthly_activity (apartmentId, transaction_date);
-
-            CREATE INDEX IF NOT EXISTS idx_activity_month
-                ON monthly_activity (transaction_date);
-
-            CREATE INDEX IF NOT EXISTS idx_activity_shortfall
-                ON monthly_activity (transaction_date ASC, id ASC)
-                WHERE contribution_shortfall > 0;
-
-            CREATE INDEX IF NOT EXISTS idx_activity_reimbursement
-                ON monthly_activity (transaction_date ASC, id ASC)
-                WHERE reimbursement_due > 0;
-
-            CREATE TABLE IF NOT EXISTS monthly_balance (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                year_month TEXT NOT NULL UNIQUE,                -- YYYY-MM (society-wide)
-                opening_cash_balance REAL NOT NULL DEFAULT 0.0,
-                total_expected_dues REAL NOT NULL DEFAULT 0.0 CHECK (total_expected_dues >= 0),
-                total_contributions REAL NOT NULL DEFAULT 0.0 CHECK (total_contributions >= 0),
-                total_expenses REAL NOT NULL DEFAULT 0.0 CHECK (total_expenses >= 0),
-                total_reimbursements_paid REAL NOT NULL DEFAULT 0.0 CHECK (total_reimbursements_paid >= 0),
-                closing_cash_balance REAL NOT NULL DEFAULT 0.0,
-                outstanding_shortfalls REAL NOT NULL DEFAULT 0.0 CHECK (outstanding_shortfalls >= 0),
-                outstanding_reimbursements REAL NOT NULL DEFAULT 0.0 CHECK (outstanding_reimbursements >= 0),
-                closing_anchored INTEGER NOT NULL DEFAULT 0 CHECK (closing_anchored IN (0, 1)),
-                notes TEXT,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_monthly_balance_ym
-                ON monthly_balance (year_month);
-            """
-        )
-        conn.commit()
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA_SQL)
+    conn.commit()

@@ -1,777 +1,603 @@
-from datetime import date
-from pathlib import Path
+from __future__ import annotations
+
 import sqlite3
 from typing import Any
-import logging
 
-from .db import get_connection, init_db
-
-logger = logging.getLogger(__name__)
+VALID_FUND_TYPES = ("maintenance", "special_project", "corpus")
+VALID_ACTOR_TYPES = ("human", "agent", "process")
 
 
 def _round_money(value: float) -> float:
     return round(float(value), 2)
 
 
-def _year_month_from_date(tx_date: str) -> str:
-    return tx_date[:7]
+def _validate_fund_type(fund_type: str) -> str:
+    if fund_type not in VALID_FUND_TYPES:
+        raise ValueError(f"Invalid fund_type '{fund_type}'. Must be one of {VALID_FUND_TYPES}")
+    return fund_type
 
 
-def _month_end_date(year_month: str) -> str:
-    year_s, month_s = year_month.split("-")
-    year, month = int(year_s), int(month_s)
-    if month == 12:
-        next_month_first = date(year + 1, 1, 1)
-    else:
-        next_month_first = date(year, month + 1, 1)
-    return date.fromordinal(next_month_first.toordinal() - 1).isoformat()
+def _validate_actor_type(actor_type: str) -> str:
+    if actor_type not in VALID_ACTOR_TYPES:
+        raise ValueError(f"Invalid actor_type '{actor_type}'. Must be one of {VALID_ACTOR_TYPES}")
+    return actor_type
 
 
-def _expected_dues_for_month(conn: sqlite3.Connection, year_month: str) -> float:
-    as_of = _month_end_date(year_month)
-    rows = conn.execute(
+def _validate_row_exists(conn: sqlite3.Connection, row_id: int, label: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM monthly_activity WHERE row_id = ?",
+        (row_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"{label} row_id={row_id} does not exist in monthly_activity")
+    return row
+
+
+def get_expected_due(conn: sqlite3.Connection, apartment_id: str, month_year: str) -> float:
+    """Resolve active monthly maintenance due for an apartment and accounting period (YYYY-MM)."""
+    period_start = f"{month_year}-01"
+    row = conn.execute(
         """
-        SELECT apartmentId, monthly_due
+        SELECT monthly_due
         FROM apartment_dues_scd
-        WHERE effective_from <= ?
+        WHERE apartment_id = ?
+          AND effective_from <= ?
           AND (effective_to IS NULL OR effective_to >= ?)
-        ORDER BY apartmentId ASC, effective_from DESC, id DESC
+        ORDER BY effective_from DESC, id DESC
+        LIMIT 1
         """,
-        (as_of, f"{year_month}-01"),
-    ).fetchall()
-
-    seen_apartments: set[str] = set()
-    total_dues = 0.0
-    for row in rows:
-        apt_id = row["apartmentId"]
-        if apt_id not in seen_apartments:
-            seen_apartments.add(apt_id)
-            total_dues = _round_money(total_dues + float(row["monthly_due"]))
-    return total_dues
+        (apartment_id, period_start, period_start),
+    ).fetchone()
+    if row is None:
+        return 0.0
+    return _round_money(row["monthly_due"])
 
 
-def _ensure_monthly_balance_row(conn: sqlite3.Connection, year_month: str) -> None:
-    conn.execute(
+def _expense_remaining_due(conn: sqlite3.Connection, expense_row_id: int) -> float:
+    """Compute remaining unpaid/unreallocated due for an expense row without mutating it."""
+    exp_row = _validate_row_exists(conn, expense_row_id, "Expense")
+    if exp_row["activity_type"] != "expense":
+        raise ValueError(f"Row {expense_row_id} is '{exp_row['activity_type']}', expected 'expense'")
+
+    paid_row = conn.execute(
         """
-        INSERT OR IGNORE INTO monthly_balance (year_month)
-        VALUES (?)
+        SELECT COALESCE(SUM(reimbursement_paid), 0.0) AS paid_sum
+        FROM monthly_activity
+        WHERE activity_type = 'reimbursement' AND target_row_id = ?
         """,
-        (year_month,),
+        (expense_row_id,),
+    ).fetchone()
+
+    realloc_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(reallocated_amount), 0.0) AS realloc_sum
+        FROM monthly_activity
+        WHERE activity_type = 'reallocation' AND source_row_id = ?
+        """,
+        (expense_row_id,),
+    ).fetchone()
+
+    remaining = (
+        float(exp_row["reimbursement_due"])
+        - float(paid_row["paid_sum"])
+        - float(realloc_row["realloc_sum"])
     )
+    return max(0.0, _round_money(remaining))
 
 
-def _refresh_month_aggregates_and_cascade(
+def _period_surplus_pool(
     conn: sqlite3.Connection,
-    start_year_month: str,
-    recompute_activity_from: str | None = None,
-) -> None:
-    """
-    Recomputes society-level monthly_balance activity totals for affected months,
-    then cascades opening_cash_balance and unanchored closing_cash_balance
-    forward from start_year_month onward.
-
-    closing_cash_balance = opening_cash_balance + total_contributions - total_expenses
-    (total_reimbursements_paid does not reduce closing_cash_balance).
-    """
-    _ensure_monthly_balance_row(conn, start_year_month)
-
-    months_to_refresh: set[str] = {start_year_month}
-    if recompute_activity_from is not None:
-        activity_months = conn.execute(
-            """
-            SELECT DISTINCT substr(transaction_date, 1, 7) AS ym
-            FROM monthly_activity
-            WHERE substr(transaction_date, 1, 7) >= ?
-            """,
-            (recompute_activity_from,),
-        ).fetchall()
-        for r in activity_months:
-            months_to_refresh.add(r["ym"])
-            _ensure_monthly_balance_row(conn, r["ym"])
-
-    later_balance_months = conn.execute(
+    apartment_id: str,
+    month_year: str,
+) -> dict[str, Any] | None:
+    """Compute gross and remaining available maintenance contribution surplus for (apartment_id, month_year)."""
+    expected_due = get_expected_due(conn, apartment_id, month_year)
+    contrib_agg = conn.execute(
         """
-        SELECT year_month
-        FROM monthly_balance
-        WHERE year_month >= ?
+        SELECT COALESCE(SUM(contribution_amount), 0.0) AS total_contrib
+        FROM monthly_activity
+        WHERE activity_type = 'contribution'
+          AND fund_type = 'maintenance'
+          AND apartmentId = ?
+          AND month_year = ?
         """,
-        (start_year_month,),
-    ).fetchall()
-    for r in later_balance_months:
-        months_to_refresh.add(r["year_month"])
+        (apartment_id, month_year),
+    ).fetchone()
+    total_contrib = _round_money(contrib_agg["total_contrib"])
+    gross_surplus = _round_money(max(0.0, total_contrib - expected_due))
+    if gross_surplus <= 0:
+        return None
 
-    for ym in sorted(months_to_refresh):
+    latest_contrib = conn.execute(
+        """
+        SELECT row_id, transaction_date
+        FROM monthly_activity
+        WHERE activity_type = 'contribution'
+          AND fund_type = 'maintenance'
+          AND apartmentId = ?
+          AND month_year = ?
+        ORDER BY transaction_date DESC, row_id DESC
+        LIMIT 1
+        """,
+        (apartment_id, month_year),
+    ).fetchone()
+    if latest_contrib is None:
+        return None
+
+    used_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(a.reallocated_amount), 0.0) AS used_sum
+        FROM monthly_activity a
+        JOIN monthly_activity c ON c.row_id = a.source_row_id
+        WHERE a.activity_type = 'reallocation'
+          AND a.fund_type = 'maintenance'
+          AND c.activity_type = 'contribution'
+          AND c.fund_type = 'maintenance'
+          AND c.apartmentId = ?
+          AND c.month_year = ?
+        """,
+        (apartment_id, month_year),
+    ).fetchone()
+
+    reimb_on_surplus = conn.execute(
+        """
+        SELECT COALESCE(SUM(r.reimbursement_paid), 0.0) AS paid_sum
+        FROM monthly_activity r
+        JOIN monthly_activity c ON c.row_id = r.target_row_id
+        WHERE r.activity_type = 'reimbursement'
+          AND c.activity_type = 'contribution'
+          AND c.fund_type = 'maintenance'
+          AND c.apartmentId = ?
+          AND c.month_year = ?
+        """,
+        (apartment_id, month_year),
+    ).fetchone()
+
+    used_amt = _round_money(float(used_row["used_sum"]) + float(reimb_on_surplus["paid_sum"]))
+    remaining_surplus = _round_money(max(0.0, gross_surplus - used_amt))
+
+    return {
+        "anchor_row_id": int(latest_contrib["row_id"]),
+        "anchor_transaction_date": latest_contrib["transaction_date"],
+        "month_year": month_year,
+        "apartmentId": apartment_id,
+        "gross_surplus": gross_surplus,
+        "used_surplus": used_amt,
+        "remaining_surplus": remaining_surplus,
+    }
+
+
+def rebuild_projections(conn: sqlite3.Connection) -> None:
+    """Deterministically rebuild apartment_monthly_balance (maintenance) and society_monthly_cashflow (all funds)."""
+    conn.execute("DELETE FROM apartment_monthly_balance")
+
+    maint_pairs: set[tuple[str, str]] = set()
+    for r in conn.execute(
+        """
+        SELECT DISTINCT month_year, apartmentId
+        FROM monthly_activity
+        WHERE fund_type = 'maintenance'
+        """
+    ).fetchall():
+        maint_pairs.add((r["month_year"], r["apartmentId"]))
+
+    for month_year, apt_id in sorted(maint_pairs):
+        expected_due = get_expected_due(conn, apt_id, month_year)
+
         agg = conn.execute(
             """
             SELECT
-                COALESCE(SUM(contribution_amount), 0.0) AS total_contributions,
-                COALESCE(SUM(expense_amount), 0.0) AS total_expenses,
-                COALESCE(SUM(reimbursement_due), 0.0) AS outstanding_reimbursements,
-                COALESCE(SUM(contribution_shortfall), 0.0) AS outstanding_shortfalls
+                COALESCE(SUM(CASE WHEN activity_type = 'contribution' THEN contribution_amount ELSE 0.0 END), 0.0) AS total_contrib,
+                COALESCE(SUM(CASE WHEN activity_type = 'expense' THEN expense_amount ELSE 0.0 END), 0.0) AS total_expense,
+                COALESCE(SUM(CASE WHEN activity_type = 'reimbursement' THEN reimbursement_paid ELSE 0.0 END), 0.0) AS total_reimb_paid,
+                COALESCE(SUM(CASE WHEN activity_type = 'reallocation' THEN reallocated_amount ELSE 0.0 END), 0.0) AS realloc_in,
+                COALESCE(SUM(CASE WHEN activity_type = 'expense' THEN reimbursement_due ELSE 0.0 END), 0.0) AS expense_reimb_due
             FROM monthly_activity
-            WHERE substr(transaction_date, 1, 7) = ?
+            WHERE apartmentId = ?
+              AND month_year = ?
+              AND fund_type = 'maintenance'
             """,
-            (ym,),
+            (apt_id, month_year),
         ).fetchone()
 
-        expected_dues = _expected_dues_for_month(conn, ym)
+        total_contrib = _round_money(agg["total_contrib"])
+        total_expense = _round_money(agg["total_expense"])
+        total_reimb_paid = _round_money(agg["total_reimb_paid"])
+        realloc_in = _round_money(agg["realloc_in"])
+        expense_reimb_due = _round_money(agg["expense_reimb_due"])
+
+        surplus_amount = _round_money(max(0.0, total_contrib - expected_due))
+        shortfall_amount = _round_money(max(0.0, expected_due - total_contrib - realloc_in))
+        total_reimb_due = _round_money(expense_reimb_due + surplus_amount)
+
         conn.execute(
             """
-            UPDATE monthly_balance
-            SET total_expected_dues = ?,
-                total_contributions = ?,
-                total_expenses = ?,
-                outstanding_shortfalls = ?,
-                outstanding_reimbursements = ?,
-                updated_at = datetime('now')
-            WHERE year_month = ?
+            INSERT INTO apartment_monthly_balance (
+                month_year, apartmentId, expected_due, total_contributions,
+                reallocated_in, shortfall_amount, surplus_amount,
+                total_expenses, total_reimbursement_due, total_reimbursement_paid
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                expected_dues,
-                _round_money(agg["total_contributions"]),
-                _round_money(agg["total_expenses"]),
-                _round_money(agg["outstanding_shortfalls"]),
-                _round_money(agg["outstanding_reimbursements"]),
-                ym,
+                month_year,
+                apt_id,
+                expected_due,
+                total_contrib,
+                realloc_in,
+                shortfall_amount,
+                surplus_amount,
+                total_expense,
+                total_reimb_due,
+                total_reimb_paid,
             ),
         )
 
-    ordered_rows = conn.execute(
-        """
-        SELECT year_month, opening_cash_balance, total_contributions,
-               total_expenses, closing_cash_balance, closing_anchored
-        FROM monthly_balance
-        WHERE year_month >= ?
-        ORDER BY year_month ASC
-        """,
-        (start_year_month,),
-    ).fetchall()
+    existing_cashflow = {
+        r["month_year"]: dict(r)
+        for r in conn.execute("SELECT * FROM society_monthly_cashflow").fetchall()
+    }
+    activity_months = {
+        r["month_year"]
+        for r in conn.execute("SELECT DISTINCT month_year FROM monthly_activity").fetchall()
+    }
+    all_months = sorted(activity_months | set(existing_cashflow.keys()))
 
-    prev_row = conn.execute(
-        """
-        SELECT closing_cash_balance
-        FROM monthly_balance
-        WHERE year_month < ?
-        ORDER BY year_month DESC
-        LIMIT 1
-        """,
-        (start_year_month,),
-    ).fetchone()
+    prev_closing: float | None = None
+    for month_year in all_months:
+        totals = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN activity_type = 'contribution' THEN contribution_amount ELSE 0.0 END), 0.0) AS contrib,
+                COALESCE(SUM(CASE WHEN activity_type = 'expense' THEN expense_amount ELSE 0.0 END), 0.0) AS expense,
+                COALESCE(SUM(CASE WHEN activity_type = 'reimbursement' THEN reimbursement_paid ELSE 0.0 END), 0.0) AS reimb_paid
+            FROM monthly_activity
+            WHERE month_year = ?
+            """,
+            (month_year,),
+        ).fetchone()
 
-    prev_closing: float | None = (
-        _round_money(prev_row["closing_cash_balance"]) if prev_row is not None else None
-    )
+        contrib = _round_money(totals["contrib"])
+        expense = _round_money(totals["expense"])
+        reimb_paid = _round_money(totals["reimb_paid"])
 
-    for idx, row in enumerate(ordered_rows):
-        ym = row["year_month"]
-        contrib = _round_money(row["total_contributions"])
-        expenses = _round_money(row["total_expenses"])
-        anchored = int(row["closing_anchored"]) == 1
+        prior_cfg = existing_cashflow.get(month_year, {})
+        anchored = int(prior_cfg.get("closing_anchored", 0))
 
-        if idx == 0:
-            opening = _round_money(row["opening_cash_balance"])
+        if prev_closing is not None and not anchored:
+            opening = prev_closing
         else:
-            opening = prev_closing if prev_closing is not None else _round_money(row["opening_cash_balance"])
+            opening = _round_money(prior_cfg.get("opening_cash_balance", 0.0))
 
-        if anchored and idx == 0 and start_year_month == ym:
-            closing = _round_money(row["closing_cash_balance"])
-        elif anchored and idx > 0:
-            closing = _round_money(row["closing_cash_balance"])
+        if anchored and "closing_cash_balance" in prior_cfg:
+            closing = _round_money(prior_cfg["closing_cash_balance"])
         else:
-            closing = _round_money(opening + contrib - expenses)
+            closing = _round_money(opening + contrib - expense)
 
         conn.execute(
             """
-            UPDATE monthly_balance
-            SET opening_cash_balance = ?,
-                closing_cash_balance = ?,
-                updated_at = datetime('now')
-            WHERE year_month = ?
+            INSERT INTO society_monthly_cashflow (
+                month_year, opening_cash_balance, total_contributions,
+                total_expenses, total_reimbursements_paid, closing_cash_balance, closing_anchored
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(month_year) DO UPDATE SET
+                opening_cash_balance = excluded.opening_cash_balance,
+                total_contributions = excluded.total_contributions,
+                total_expenses = excluded.total_expenses,
+                total_reimbursements_paid = excluded.total_reimbursements_paid,
+                closing_cash_balance = excluded.closing_cash_balance,
+                closing_anchored = excluded.closing_anchored
             """,
-            (opening, closing, ym),
+            (month_year, opening, contrib, expense, reimb_paid, closing, anchored),
         )
         prev_closing = closing
 
+    conn.commit()
 
-def _reconcile_fifo_in_tx(
+
+def record_contribution(
+    conn: sqlite3.Connection,
+    transaction_date: str,
+    month_year: str,
+    apartment_id: str,
+    amount: float,
+    source_row_id: int | None = None,
+    notes: str = "",
+    auto_reallocate: bool = False,
+    fund_type: str = "maintenance",
+    project_ref: str | None = None,
+    actor_type: str = "human",
+    actor_ref: str | None = None,
+) -> int:
+    """Append a contribution activity row without mutating prior rows."""
+    if amount <= 0:
+        raise ValueError("Contribution amount must be greater than 0")
+    ft = _validate_fund_type(fund_type)
+    actor = _validate_actor_type(actor_type)
+    if source_row_id is not None:
+        _validate_row_exists(conn, source_row_id, "Source")
+
+    cur = conn.execute(
+        """
+        INSERT INTO monthly_activity (
+            activity_type, actor_type, actor_ref, fund_type, project_ref,
+            transaction_date, month_year, apartmentId,
+            contribution_amount, expense_amount, reimbursement_due,
+            reimbursement_paid, reallocated_amount, source_row_id, target_row_id, notes
+        ) VALUES ('contribution', ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, 0.0, 0.0, ?, NULL, ?)
+        """,
+        (
+            actor,
+            actor_ref,
+            ft,
+            project_ref,
+            transaction_date,
+            month_year,
+            apartment_id,
+            _round_money(amount),
+            source_row_id,
+            notes,
+        ),
+    )
+    row_id = int(cur.lastrowid)
+    rebuild_projections(conn)
+    if auto_reallocate and ft == "maintenance":
+        reallocate_surplus(conn, apartment_id=apartment_id, transaction_date=transaction_date)
+    return row_id
+
+
+def record_expense(
+    conn: sqlite3.Connection,
+    transaction_date: str,
+    month_year: str,
+    apartment_id: str,
+    amount: float,
+    reimbursement_due: float | None = None,
+    notes: str = "",
+    fund_type: str = "maintenance",
+    project_ref: str | None = None,
+    actor_type: str = "human",
+    actor_ref: str | None = None,
+) -> int:
+    """Append an expense activity row; reimbursement_due defaults to expense amount."""
+    if amount <= 0:
+        raise ValueError("Expense amount must be greater than 0")
+    ft = _validate_fund_type(fund_type)
+    actor = _validate_actor_type(actor_type)
+    due = _round_money(amount if reimbursement_due is None else reimbursement_due)
+    if due < 0:
+        raise ValueError("reimbursement_due cannot be negative")
+
+    cur = conn.execute(
+        """
+        INSERT INTO monthly_activity (
+            activity_type, actor_type, actor_ref, fund_type, project_ref,
+            transaction_date, month_year, apartmentId,
+            contribution_amount, expense_amount, reimbursement_due,
+            reimbursement_paid, reallocated_amount, source_row_id, target_row_id, notes
+        ) VALUES ('expense', ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, 0.0, 0.0, NULL, NULL, ?)
+        """,
+        (
+            actor,
+            actor_ref,
+            ft,
+            project_ref,
+            transaction_date,
+            month_year,
+            apartment_id,
+            _round_money(amount),
+            due,
+            notes,
+        ),
+    )
+    row_id = int(cur.lastrowid)
+    rebuild_projections(conn)
+    return row_id
+
+
+def record_reimbursement(
+    conn: sqlite3.Connection,
+    transaction_date: str,
+    month_year: str,
+    apartment_id: str,
+    amount: float,
+    target_row_id: int,
+    notes: str = "",
+    actor_type: str = "human",
+    actor_ref: str | None = None,
+) -> int:
+    """Append a reimbursement payout row referencing an expense row_id."""
+    if amount <= 0:
+        raise ValueError("Reimbursement amount must be greater than 0")
+    actor = _validate_actor_type(actor_type)
+
+    target_row = _validate_row_exists(conn, target_row_id, "Target")
+    remaining = _expense_remaining_due(conn, target_row_id)
+    paid_amt = _round_money(amount)
+    if paid_amt > remaining + 1e-9:
+        raise ValueError(
+            f"Reimbursement {paid_amt} exceeds remaining due {remaining} on row {target_row_id}"
+        )
+
+    cur = conn.execute(
+        """
+        INSERT INTO monthly_activity (
+            activity_type, actor_type, actor_ref, fund_type, project_ref,
+            transaction_date, month_year, apartmentId,
+            contribution_amount, expense_amount, reimbursement_due,
+            reimbursement_paid, reallocated_amount, source_row_id, target_row_id, notes
+        ) VALUES ('reimbursement', ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, 0.0, ?, 0.0, NULL, ?, ?)
+        """,
+        (
+            actor,
+            actor_ref,
+            target_row["fund_type"],
+            target_row["project_ref"],
+            transaction_date,
+            month_year,
+            apartment_id,
+            paid_amt,
+            target_row_id,
+            notes,
+        ),
+    )
+    row_id = int(cur.lastrowid)
+    rebuild_projections(conn)
+    return row_id
+
+
+def reallocate_surplus(
+    conn: sqlite3.Connection,
+    apartment_id: str,
+    transaction_date: str | None = None,
+    actor_ref: str = "ledger.reallocate_surplus",
+) -> list[int]:
+    """Append process-triggered reallocation rows offsetting open maintenance shortfalls within apartment_id."""
+    rebuild_projections(conn)
+    created_ids: list[int] = []
+
+    surplus_periods = conn.execute(
+        """
+        SELECT month_year
+        FROM apartment_monthly_balance
+        WHERE apartmentId = ?
+          AND surplus_amount > 0
+        ORDER BY month_year ASC
+        """,
+        (apartment_id,),
+    ).fetchall()
+
+    shortfall_rows = conn.execute(
+        """
+        SELECT month_year, shortfall_amount
+        FROM apartment_monthly_balance
+        WHERE apartmentId = ?
+          AND shortfall_amount > 0
+        ORDER BY month_year ASC
+        """,
+        (apartment_id,),
+    ).fetchall()
+
+    shortfalls = [
+        {"month_year": r["month_year"], "remaining": float(r["shortfall_amount"])}
+        for r in shortfall_rows
+    ]
+
+    for sp in surplus_periods:
+        pool = _period_surplus_pool(conn, apartment_id, sp["month_year"])
+        if pool is None:
+            continue
+        avail = float(pool["remaining_surplus"])
+        if avail <= 0:
+            continue
+
+        for sf in shortfalls:
+            if avail <= 0:
+                break
+            if sf["remaining"] <= 0:
+                continue
+
+            alloc = _round_money(min(avail, sf["remaining"]))
+            if alloc <= 0:
+                continue
+
+            eff_date = transaction_date or pool["anchor_transaction_date"]
+            cur = conn.execute(
+                """
+                INSERT INTO monthly_activity (
+                    activity_type, actor_type, actor_ref, fund_type, project_ref,
+                    transaction_date, month_year, apartmentId,
+                    contribution_amount, expense_amount, reimbursement_due,
+                    reimbursement_paid, reallocated_amount, source_row_id, target_row_id, notes
+                ) VALUES ('reallocation', 'process', ?, 'maintenance', NULL, ?, ?, ?, 0.0, 0.0, 0.0, 0.0, ?, ?, NULL, ?)
+                """,
+                (
+                    actor_ref,
+                    eff_date,
+                    sf["month_year"],
+                    apartment_id,
+                    alloc,
+                    pool["anchor_row_id"],
+                    f"Reallocate surplus from {pool['month_year']} (row {pool['anchor_row_id']}) to {sf['month_year']}",
+                ),
+            )
+            created_ids.append(int(cur.lastrowid))
+            avail = _round_money(avail - alloc)
+            sf["remaining"] = _round_money(sf["remaining"] - alloc)
+
+    if created_ids:
+        rebuild_projections(conn)
+    return created_ids
+
+
+def list_unpaid_reimbursements(
     conn: sqlite3.Connection,
     apartment_id: str | None = None,
-) -> dict[str, Any]:
-    """
-    Allocates oldest reimbursement_due against oldest contribution_shortfall
-    ordered by transaction_date ASC, id ASC. expense_amount is never mutated.
-    Returns allocation details and the earliest affected year_month.
-    """
-    allocations: list[dict[str, Any]] = []
-    earliest_ym: str | None = None
-
-    apt_filter = "AND apartmentId = ?" if apartment_id else ""
-    params: tuple[Any, ...] = (apartment_id,) if apartment_id else ()
-
-    shortfall_rows = [
-        dict(r)
-        for r in conn.execute(
-            f"""
-            SELECT id, transaction_date, apartmentId, contribution_shortfall
-            FROM monthly_activity
-            WHERE contribution_shortfall > 0
-              {apt_filter}
-            ORDER BY transaction_date ASC, id ASC
-            """,
-            params,
-        ).fetchall()
-    ]
-
-    reimb_rows = [
-        dict(r)
-        for r in conn.execute(
-            f"""
-            SELECT id, transaction_date, apartmentId, reimbursement_due
-            FROM monthly_activity
-            WHERE reimbursement_due > 0
-              {apt_filter}
-            ORDER BY transaction_date ASC, id ASC
-            """,
-            params,
-        ).fetchall()
-    ]
-
-    s_idx = 0
-    r_idx = 0
-    total_allocated = 0.0
-
-    while s_idx < len(shortfall_rows) and r_idx < len(reimb_rows):
-        s_row = shortfall_rows[s_idx]
-        r_row = reimb_rows[r_idx]
-        avail_shortfall = _round_money(s_row["contribution_shortfall"])
-        avail_reimb = _round_money(r_row["reimbursement_due"])
-
-        if avail_shortfall <= 0:
-            s_idx += 1
-            continue
-        if avail_reimb <= 0:
-            r_idx += 1
-            continue
-
-        applied = _round_money(min(avail_shortfall, avail_reimb))
-        s_row["contribution_shortfall"] = _round_money(avail_shortfall - applied)
-        r_row["reimbursement_due"] = _round_money(avail_reimb - applied)
-        total_allocated = _round_money(total_allocated + applied)
-
-        for candidate_ym in (
-            _year_month_from_date(s_row["transaction_date"]),
-            _year_month_from_date(r_row["transaction_date"]),
-        ):
-            if earliest_ym is None or candidate_ym < earliest_ym:
-                earliest_ym = candidate_ym
-
-        allocations.append(
-            {
-                "shortfall_row_id": s_row["id"],
-                "shortfall_date": s_row["transaction_date"],
-                "reimbursement_row_id": r_row["id"],
-                "reimbursement_date": r_row["transaction_date"],
-                "apartmentId": s_row["apartmentId"],
-                "amount_applied": applied,
-            }
-        )
-
-        if s_row["contribution_shortfall"] == 0:
-            s_idx += 1
-        if r_row["reimbursement_due"] == 0:
-            r_idx += 1
-
-    for s_row in shortfall_rows:
-        conn.execute(
-            "UPDATE monthly_activity SET contribution_shortfall = ? WHERE id = ?",
-            (s_row["contribution_shortfall"], s_row["id"]),
-        )
-
-    for r_row in reimb_rows:
-        conn.execute(
-            "UPDATE monthly_activity SET reimbursement_due = ? WHERE id = ?",
-            (r_row["reimbursement_due"], r_row["id"]),
-        )
-
-    return {
-        "total_allocated": total_allocated,
-        "allocations_count": len(allocations),
-        "allocations": allocations,
-        "earliest_affected_year_month": earliest_ym,
-    }
-
-
-def set_apartment_due(
-    db_path: Path,
-    apartment_id: str,
-    effective_from: str,
-    monthly_due: float,
-    notes: str | None = None,
-) -> dict[str, Any]:
-    init_db(db_path)
-    due_val = _round_money(monthly_due)
-    affected_ym = _year_month_from_date(effective_from)
-
-    with get_connection(db_path) as conn:
-        conn.execute(
-            """
-            UPDATE apartment_dues_scd
-            SET effective_to = date(?, '-1 day')
-            WHERE apartmentId = ?
-              AND effective_to IS NULL
-              AND effective_from <= ?
-            """,
-            (effective_from, apartment_id, effective_from),
-        )
-        cur = conn.execute(
-            """
-            INSERT INTO apartment_dues_scd (
-                apartmentId, effective_from, effective_to, monthly_due, notes
-            )
-            VALUES (?, ?, NULL, ?, ?)
-            """,
-            (apartment_id, effective_from, due_val, notes),
-        )
-        _refresh_month_aggregates_and_cascade(conn, start_year_month=affected_ym)
-        conn.commit()
-
-    return {
-        "scd_id": cur.lastrowid,
-        "apartmentId": apartment_id,
-        "effective_from": effective_from,
-        "monthly_due": due_val,
-    }
-
-
-def get_active_due(db_path: Path, apartment_id: str, as_of_date: str) -> float:
-    init_db(db_path)
-    with get_connection(db_path) as conn:
-        row = conn.execute(
-            """
-            SELECT monthly_due
-            FROM apartment_dues_scd
-            WHERE apartmentId = ?
-              AND effective_from <= ?
-              AND (effective_to IS NULL OR effective_to >= ?)
-            ORDER BY effective_from DESC, id DESC
-            LIMIT 1
-            """,
-            (apartment_id, as_of_date, as_of_date),
-        ).fetchone()
-        return _round_money(row["monthly_due"]) if row else 0.0
-
-
-def record_activity(
-    db_path: Path,
-    transaction_date: str,
-    apartment_id: str,
-    contribution_amount: float = 0.0,
-    expense_amount: float = 0.0,
-    reimbursement_due: float = 0.0,
-    expected_due: float | None = None,
-    notes: str | None = None,
-) -> dict[str, Any]:
-    init_db(db_path)
-    contrib_val = _round_money(contribution_amount)
-    expense_val = _round_money(expense_amount)
-    reimb_val = _round_money(reimbursement_due)
-    tx_ym = _year_month_from_date(transaction_date)
-
-    ## Safety checks/ Guardrails
-    if contrib_val > 0 and expense_val > 0:
-        raise ValueError(
-            "An activity must be either a contribution or an expense, not both."
-        )
-
-    if contrib_val < 0 or expense_val < 0:
-        raise ValueError("contribution_amount and expense_amount must be >= 0")
-
-    if reimbursement_due is not None and reimbursement_due > 0:
-        reimb_val = _round_money(reimbursement_due)
-        if reimb_val < 0:
-            raise ValueError("reimbursement_due must be >= 0")
-    elif expense_val > 0:
-        reimb_val = expense_val
-    else:
-        reimb_val = 0.0
-
-    with get_connection(db_path) as conn:
-        if expected_due is not None:
-            due_val = _round_money(expected_due)
-        else:
-            due_row = conn.execute(
-                """
-                SELECT monthly_due
-                FROM apartment_dues_scd
-                WHERE apartmentId = ?
-                  AND effective_from <= ?
-                  AND (effective_to IS NULL OR effective_to >= ?)
-                ORDER BY effective_from DESC, id DESC
-                LIMIT 1
-                """,
-                (apartment_id, transaction_date, transaction_date),
-            ).fetchone()
-            due_val = _round_money(due_row["monthly_due"]) if due_row else 0.0
-
-        shortfall_val = _round_money(max(0.0, due_val - contrib_val)) if contrib_val > 0 else 0.0
-
-        cur = conn.execute(
-            """
-            INSERT INTO monthly_activity (
-                transaction_date, apartmentId, contribution_amount,
-                contribution_shortfall, expense_amount, reimbursement_due, notes
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                transaction_date,
-                apartment_id,
-                contrib_val,
-                shortfall_val,
-                expense_val,
-                reimb_val,
-                notes,
-            ),
-        )
-        row_id = cur.lastrowid
-
-        fifo_result = _reconcile_fifo_in_tx(conn, apartment_id=apartment_id)
-        earliest_ym = fifo_result["earliest_affected_year_month"]
-        cascade_start = min(tx_ym, earliest_ym) if earliest_ym else tx_ym
-
-        _refresh_month_aggregates_and_cascade(
-            conn,
-            start_year_month=cascade_start,
-            recompute_activity_from=cascade_start,
-        )
-        conn.commit()
-
-        balance_row = dict(
-            conn.execute(
-                "SELECT * FROM monthly_balance WHERE year_month = ?",
-                (tx_ym,),
-            ).fetchone()
-        )
-
-    return {
-        "row_id": row_id,
-        "apartmentId": apartment_id,
-        "transaction_date": transaction_date,
-        "year_month": tx_ym,
-        "expected_due": due_val,
-        "contribution_amount": contrib_val,
-        "contribution_shortfall_recorded": shortfall_val,
-        "expense_amount": expense_val,
-        "reimbursement_due_recorded": reimb_val,
-        "fifo_reconciliation": {
-            "total_allocated": fifo_result["total_allocated"],
-            "allocations_count": fifo_result["allocations_count"],
-            "allocations": fifo_result["allocations"],
-        },
-        "society_monthly_balance": balance_row,
-    }
-
-
-def reconcile_fifo(db_path: Path, apartment_id: str | None = None) -> dict[str, Any]:
-    init_db(db_path)
-    with get_connection(db_path) as conn:
-        fifo_result = _reconcile_fifo_in_tx(conn, apartment_id=apartment_id)
-        earliest_ym = fifo_result["earliest_affected_year_month"]
-        if earliest_ym:
-            _refresh_month_aggregates_and_cascade(
-                conn,
-                start_year_month=earliest_ym,
-                recompute_activity_from=earliest_ym,
-            )
-        conn.commit()
-
-    return {
-        "total_allocated": fifo_result["total_allocated"],
-        "allocations_count": fifo_result["allocations_count"],
-        "allocations": fifo_result["allocations"],
-    }
-
-
-def set_closing_balance(
-    db_path: Path,
-    year_month: str,
-    closing_cash_balance: float,
-    notes: str | None = None,
-) -> dict[str, Any]:
-    """
-    Sets the society-level closing_cash_balance for year_month (YYYY-MM) and
-    cascades opening_cash_balance forward to subsequent months only.
-    Does not mutate prior months or deduct reimbursements paid from closing cash.
-    """
-    init_db(db_path)
-    closing_val = _round_money(closing_cash_balance)
-
-    with get_connection(db_path) as conn:
-        _ensure_monthly_balance_row(conn, year_month)
-        if notes is not None:
-            conn.execute(
-                """
-                UPDATE monthly_balance
-                SET closing_cash_balance = ?,
-                    closing_anchored = 1,
-                    notes = ?,
-                    updated_at = datetime('now')
-                WHERE year_month = ?
-                """,
-                (closing_val, notes, year_month),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE monthly_balance
-                SET closing_cash_balance = ?,
-                    closing_anchored = 1,
-                    updated_at = datetime('now')
-                WHERE year_month = ?
-                """,
-                (closing_val, year_month),
-            )
-
-        _refresh_month_aggregates_and_cascade(conn, start_year_month=year_month)
-        conn.commit()
-
-        updated_row = dict(
-            conn.execute(
-                "SELECT * FROM monthly_balance WHERE year_month = ?",
-                (year_month,),
-            ).fetchone()
-        )
-
-    return {
-        "year_month": year_month,
-        "closing_cash_balance": closing_val,
-        "society_monthly_balance": updated_row,
-    }
-
-
-def get_monthly_balance(db_path: Path, year_month: str) -> dict[str, Any]:
-    init_db(db_path)
-    with get_connection(db_path) as conn:
-        _ensure_monthly_balance_row(conn, year_month)
-        _refresh_month_aggregates_and_cascade(conn, start_year_month=year_month)
-        conn.commit()
-        row = conn.execute(
-            "SELECT * FROM monthly_balance WHERE year_month = ?",
-            (year_month,),
-        ).fetchone()
-        return dict(row) if row else {}
-
-def list_reimbursement_activities(
-    db_path: Path,
-    apartment_id: str | None = None,
-    year_month: str | None = None,
-    transaction_date: str | None = None,
-    only_open: bool = False,
+    month_year: str | None = None,
+    fund_type: str | None = None,
 ) -> list[dict[str, Any]]:
-    """List monthly_activity rows so an agent can locate the right row_id before updating."""
-    init_db(db_path)
-    clauses: list[str] = []
+    """List expense rows with remaining unpaid/unreallocated reimbursement_due."""
+    sql = """
+        SELECT
+            ma.row_id,
+            ma.activity_type,
+            ma.actor_type,
+            ma.actor_ref,
+            ma.fund_type,
+            ma.project_ref,
+            ma.transaction_date,
+            ma.month_year,
+            ma.apartmentId,
+            ma.reimbursement_due AS initial_due,
+            COALESCE((
+                SELECT SUM(r.reimbursement_paid)
+                FROM monthly_activity r
+                WHERE r.activity_type = 'reimbursement' AND r.target_row_id = ma.row_id
+            ), 0.0) AS total_paid,
+            COALESCE((
+                SELECT SUM(a.reallocated_amount)
+                FROM monthly_activity a
+                WHERE a.activity_type = 'reallocation' AND a.source_row_id = ma.row_id
+            ), 0.0) AS total_reallocated,
+            ma.notes
+        FROM monthly_activity ma
+        WHERE ma.activity_type = 'expense'
+          AND ma.reimbursement_due > 0
+    """
     params: list[Any] = []
-
-    if apartment_id:
-        clauses.append("apartmentId = ?")
+    if apartment_id is not None:
+        sql += " AND ma.apartmentId = ?"
         params.append(apartment_id)
-    if year_month:
-        clauses.append("substr(transaction_date, 1, 7) = ?")
-        params.append(year_month)
-    if transaction_date:
-        clauses.append("transaction_date = ?")
-        params.append(transaction_date)
-    if only_open:
-        clauses.append("reimbursement_due > 0")
+    if month_year is not None:
+        sql += " AND ma.month_year = ?"
+        params.append(month_year)
+    if fund_type is not None:
+        sql += " AND ma.fund_type = ?"
+        params.append(_validate_fund_type(fund_type))
 
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    with get_connection(db_path) as conn:
-        rows = conn.execute(
-            f"""
-            SELECT id, transaction_date, apartmentId, contribution_amount,
-                   contribution_shortfall, expense_amount, reimbursement_due, notes
-            FROM monthly_activity
-            {where_sql}
-            ORDER BY transaction_date ASC, id ASC
-            """,
-            params,
-        ).fetchall()
-        return [dict(r) for r in rows]
+    sql += " ORDER BY ma.month_year ASC, ma.transaction_date ASC, ma.row_id ASC"
 
-
-def update_reimbursement_due(
-    db_path: Path,
-    reimbursement_due: float,
-    row_id: int | None = None,
-    apartment_id: str | None = None,
-    transaction_date: str | None = None,
-    year_month: str | None = None,
-    notes_contains: str | None = None,
-    notes: str | None = None,
-) -> dict[str, Any]:
-    """
-    Updates reimbursement_due on a monthly_activity row (resolved by row_id or
-    matching filters), increments total_reimbursements_paid on monthly_balance when
-    reimbursement_due decreases, re-runs FIFO reconciliation, and refreshes
-    monthly_balance from the earliest affected month onward.
-    Never mutates expense_amount or deducts reimbursements from closing_cash_balance.
-    """
-    init_db(db_path)
-    new_reimb = _round_money(reimbursement_due)
-    if new_reimb < 0:
-        raise ValueError("reimbursement_due must be >= 0")
-
-    with get_connection(db_path) as conn:
-        if row_id is not None:
-            logger.info(f"Looking up monthly_activity row by row_id: {row_id}")
-            candidates = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT id, transaction_date, apartmentId, reimbursement_due, expense_amount, notes
-                    FROM monthly_activity
-                    WHERE id = ?
-                    """,
-                    (row_id,),
-                ).fetchall()
-            ]
-            logger.info(f"Found {len(candidates)} candidates for row_id {row_id}")
-        else:
-            logger.info(f"No row_id provided, filtering by other params")
-            clauses: list[str] = []
-            params: list[Any] = []
-            if apartment_id:
-                clauses.append("apartmentId = ?")
-                params.append(apartment_id)
-            if transaction_date:
-                clauses.append("transaction_date = ?")
-                params.append(transaction_date)
-            if year_month:
-                clauses.append("substr(transaction_date, 1, 7) = ?")
-                params.append(year_month)
-            if notes_contains:
-                clauses.append("LOWER(COALESCE(notes, '')) LIKE ?")
-                params.append(f"%{notes_contains.lower()}%")
-
-            if not clauses:
-                raise ValueError(
-                    "Provide row_id or at least one filter (apartment_id, transaction_date, year_month, notes_contains)."
-                )
-
-            where_sql = " AND ".join(clauses)
-            logger.info(f"Looking up monthly_activity row by filters: {where_sql} with params {params}")
-            candidates = [
-                dict(r)
-                for r in conn.execute(
-                    f"""
-                    SELECT id, transaction_date, apartmentId, reimbursement_due, expense_amount, notes
-                    FROM monthly_activity
-                    WHERE {where_sql}
-                    ORDER BY transaction_date ASC, id ASC
-                    """,
-                    params,
-                ).fetchall()
-            ]
-
-            logger.info(f"Found {len(candidates)} candidates for filters: {where_sql} with params {params}")
-
-        if not candidates:
-            return {
-                "status": "not_found",
-                "message": "No matching monthly_activity row found.",
-            }
-
-        if len(candidates) > 1:
-            return {
-                "status": "ambiguous",
-                "message": "Multiple monthly_activity rows matched; specify row_id or narrow filters.",
-                "candidates": candidates,
-            }
-
-        logger.info(f"Identified one candidate activity - {candidates[0]}")
-
-        target = candidates[0]
-        target_id = int(target["id"])
-        apt_id = str(target["apartmentId"])
-        tx_date = str(target["transaction_date"])
-        row_ym = _year_month_from_date(tx_date)
-        prev_reimb = _round_money(target["reimbursement_due"])
-        paid_delta = _round_money(max(0.0, prev_reimb - new_reimb))
-
-        if notes is not None:
-            logger.info(f"Updating reimbursement_due and notes for row_id {target_id}: new_reimb={new_reimb}, notes={notes}")
-            conn.execute(
-                """
-                UPDATE monthly_activity
-                SET reimbursement_due = ?, notes = ?
-                WHERE id = ?
-                """,
-                (new_reimb, notes, target_id),
-            )
-        else:
-            logger.info(f"Updating reimbursement_due for row_id {target_id}: new_reimb={new_reimb}")
-            conn.execute(
-                """
-                UPDATE monthly_activity
-                SET reimbursement_due = ?
-                WHERE id = ?
-                """,
-                (new_reimb, target_id),
-            )
-
-        _ensure_monthly_balance_row(conn, row_ym)
-        if paid_delta > 0:
-            logger.info(f"Incrementing total_reimbursements_paid by {paid_delta} for year_month {row_ym}")
-            conn.execute(
-                """
-                UPDATE monthly_balance
-                SET total_reimbursements_paid = ROUND(total_reimbursements_paid + ?, 2),
-                    updated_at = datetime('now')
-                WHERE year_month = ?
-                """,
-                (paid_delta, row_ym),
-            )
-
-        logger.info(f"Reconciling FIFO for apartment_id {apt_id}")
-        fifo_result = _reconcile_fifo_in_tx(conn, apartment_id=apt_id)
-        earliest_ym = fifo_result["earliest_affected_year_month"]
-        cascade_start = min(row_ym, earliest_ym) if earliest_ym else row_ym
-
-        logger.info(f"Refreshing month aggregates and cascading from year_month {cascade_start}")
-        _refresh_month_aggregates_and_cascade(
-            conn,
-            start_year_month=cascade_start,
-            recompute_activity_from=cascade_start,
+    results: list[dict[str, Any]] = []
+    for r in conn.execute(sql, params).fetchall():
+        remaining = _round_money(
+            max(0.0, float(r["initial_due"]) - float(r["total_paid"]) - float(r["total_reallocated"]))
         )
-        conn.commit()
-
-        updated_row = dict(
-            conn.execute(
-                "SELECT * FROM monthly_activity WHERE id = ?",
-                (target_id,),
-            ).fetchone()
-        )
-        balance_row = dict(
-            conn.execute(
-                "SELECT * FROM monthly_balance WHERE year_month = ?",
-                (row_ym,),
-            ).fetchone()
-        )
-
-    return {
-        "status": "updated",
-        "row_id": target_id,
-        "apartmentId": apt_id,
-        "year_month": row_ym,
-        "previous_reimbursement_due": prev_reimb,
-        "new_reimbursement_due": new_reimb,
-        "reimbursement_paid_recorded": paid_delta,
-        "activity_row": updated_row,
-        "fifo_reconciliation": {
-            "total_allocated": fifo_result["total_allocated"],
-            "allocations_count": fifo_result["allocations_count"],
-            "allocations": fifo_result["allocations"],
-        },
-        "society_monthly_balance": balance_row,
-    }
+        if remaining > 0:
+            results.append(
+                {
+                    "row_id": r["row_id"],
+                    "activity_type": r["activity_type"],
+                    "actor_type": r["actor_type"],
+                    "actor_ref": r["actor_ref"],
+                    "fund_type": r["fund_type"],
+                    "project_ref": r["project_ref"],
+                    "transaction_date": r["transaction_date"],
+                    "month_year": r["month_year"],
+                    "apartmentId": r["apartmentId"],
+                    "initial_due": _round_money(r["initial_due"]),
+                    "total_paid": _round_money(r["total_paid"]),
+                    "total_reallocated": _round_money(r["total_reallocated"]),
+                    "remaining_due": remaining,
+                    "notes": r["notes"],
+                }
+            )
+    return results
