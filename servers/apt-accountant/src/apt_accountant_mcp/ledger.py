@@ -5,6 +5,7 @@ from typing import Any
 
 VALID_FUND_TYPES = ("maintenance", "special_project", "corpus")
 VALID_ACTOR_TYPES = ("human", "agent", "process")
+REALLOC_PROCESS_REF = "ledger.reallocate_surplus"
 
 
 def _round_money(value: float) -> float:
@@ -54,7 +55,11 @@ def get_expected_due(conn: sqlite3.Connection, apartment_id: str, month_year: st
 
 
 def _expense_remaining_due(conn: sqlite3.Connection, expense_row_id: int) -> float:
-    """Compute remaining unpaid/unreallocated due for an expense row without mutating it."""
+    """Compute remaining unpaid due for an expense row without mutating it."""
+    ## Reimbursement rows reference the expense row via target_row_id, so we can sum all reimbursement_paid for that expense.
+    ## Expense rows are always reimbursed.  The reimbursement either results in a payment to the apartment or 
+    ## converted into a contribution activity of that apartment.
+    ## We also validate that the expense_row_id exists and is of type 'expense'.
     exp_row = _validate_row_exists(conn, expense_row_id, "Expense")
     if exp_row["activity_type"] != "expense":
         raise ValueError(f"Row {expense_row_id} is '{exp_row['activity_type']}', expected 'expense'")
@@ -68,21 +73,9 @@ def _expense_remaining_due(conn: sqlite3.Connection, expense_row_id: int) -> flo
         (expense_row_id,),
     ).fetchone()
 
-    realloc_row = conn.execute(
-        """
-        SELECT COALESCE(SUM(reallocated_amount), 0.0) AS realloc_sum
-        FROM monthly_activity
-        WHERE activity_type = 'reallocation' AND source_row_id = ?
-        """,
-        (expense_row_id,),
-    ).fetchone()
-
-    remaining = (
-        float(exp_row["reimbursement_due"])
-        - float(paid_row["paid_sum"])
-        - float(realloc_row["realloc_sum"])
-    )
+    remaining = float(exp_row["reimbursement_due"]) - float(paid_row["paid_sum"])
     return max(0.0, _round_money(remaining))
+
 
 
 def _period_surplus_pool(
@@ -108,12 +101,13 @@ def _period_surplus_pool(
     if gross_surplus <= 0:
         return None
 
-    latest_contrib = conn.execute(
+    latest_natural_contrib = conn.execute(
         """
         SELECT row_id, transaction_date
         FROM monthly_activity
         WHERE activity_type = 'contribution'
           AND fund_type = 'maintenance'
+          AND actor_type != 'process'
           AND apartmentId = ?
           AND month_year = ?
         ORDER BY transaction_date DESC, row_id DESC
@@ -121,7 +115,7 @@ def _period_surplus_pool(
         """,
         (apartment_id, month_year),
     ).fetchone()
-    if latest_contrib is None:
+    if latest_natural_contrib is None:
         return None
 
     used_row = conn.execute(
@@ -139,26 +133,12 @@ def _period_surplus_pool(
         (apartment_id, month_year),
     ).fetchone()
 
-    reimb_on_surplus = conn.execute(
-        """
-        SELECT COALESCE(SUM(r.reimbursement_paid), 0.0) AS paid_sum
-        FROM monthly_activity r
-        JOIN monthly_activity c ON c.row_id = r.target_row_id
-        WHERE r.activity_type = 'reimbursement'
-          AND c.activity_type = 'contribution'
-          AND c.fund_type = 'maintenance'
-          AND c.apartmentId = ?
-          AND c.month_year = ?
-        """,
-        (apartment_id, month_year),
-    ).fetchone()
-
-    used_amt = _round_money(float(used_row["used_sum"]) + float(reimb_on_surplus["paid_sum"]))
+    used_amt = _round_money(float(used_row["used_sum"]))
     remaining_surplus = _round_money(max(0.0, gross_surplus - used_amt))
 
     return {
-        "anchor_row_id": int(latest_contrib["row_id"]),
-        "anchor_transaction_date": latest_contrib["transaction_date"],
+        "anchor_row_id": int(latest_natural_contrib["row_id"]),
+        "anchor_transaction_date": latest_natural_contrib["transaction_date"],
         "month_year": month_year,
         "apartmentId": apartment_id,
         "gross_surplus": gross_surplus,
@@ -168,7 +148,7 @@ def _period_surplus_pool(
 
 
 def rebuild_projections(conn: sqlite3.Connection) -> None:
-    """Deterministically rebuild apartment_monthly_balance (maintenance) and society_monthly_cashflow (all funds)."""
+    """Deterministically rebuild apartment_monthly_balance (maintenance) and society_monthly_cashflow (natural cash)."""
     conn.execute("DELETE FROM apartment_monthly_balance")
 
     maint_pairs: set[tuple[str, str]] = set()
@@ -206,8 +186,9 @@ def rebuild_projections(conn: sqlite3.Connection) -> None:
         realloc_in = _round_money(agg["realloc_in"])
         expense_reimb_due = _round_money(agg["expense_reimb_due"])
 
+        # Symmetrical equations across natural + reallocation-sourced contributions
+        shortfall_amount = _round_money(max(0.0, expected_due - total_contrib))
         surplus_amount = _round_money(max(0.0, total_contrib - expected_due))
-        shortfall_amount = _round_money(max(0.0, expected_due - total_contrib - realloc_in))
         total_reimb_due = _round_money(expense_reimb_due + surplus_amount)
 
         conn.execute(
@@ -232,6 +213,7 @@ def rebuild_projections(conn: sqlite3.Connection) -> None:
             ),
         )
 
+    # society_monthly_cashflow counts natural contributions (excluding process reallocation synthetic rows)
     existing_cashflow = {
         r["month_year"]: dict(r)
         for r in conn.execute("SELECT * FROM society_monthly_cashflow").fetchall()
@@ -247,7 +229,7 @@ def rebuild_projections(conn: sqlite3.Connection) -> None:
         totals = conn.execute(
             """
             SELECT
-                COALESCE(SUM(CASE WHEN activity_type = 'contribution' THEN contribution_amount ELSE 0.0 END), 0.0) AS contrib,
+                COALESCE(SUM(CASE WHEN activity_type = 'contribution' AND actor_type != 'process' THEN contribution_amount ELSE 0.0 END), 0.0) AS contrib,
                 COALESCE(SUM(CASE WHEN activity_type = 'expense' THEN expense_amount ELSE 0.0 END), 0.0) AS expense,
                 COALESCE(SUM(CASE WHEN activity_type = 'reimbursement' THEN reimbursement_paid ELSE 0.0 END), 0.0) AS reimb_paid
             FROM monthly_activity
@@ -405,7 +387,7 @@ def record_reimbursement(
     actor_type: str = "human",
     actor_ref: str | None = None,
 ) -> int:
-    """Append a reimbursement payout row referencing an expense row_id."""
+    """Append a reimbursement payout row referencing an expense row_id via target_row_id."""
     if amount <= 0:
         raise ValueError("Reimbursement amount must be greater than 0")
     actor = _validate_actor_type(actor_type)
@@ -449,9 +431,9 @@ def reallocate_surplus(
     conn: sqlite3.Connection,
     apartment_id: str,
     transaction_date: str | None = None,
-    actor_ref: str = "ledger.reallocate_surplus",
+    actor_ref: str = REALLOC_PROCESS_REF,
 ) -> list[int]:
-    """Append process-triggered reallocation rows offsetting open maintenance shortfalls within apartment_id."""
+    """Append reallocation + synthetic contribution rows capped so target total_contributions <= expected_due."""
     rebuild_projections(conn)
     created_ids: list[int] = []
 
@@ -468,7 +450,7 @@ def reallocate_surplus(
 
     shortfall_rows = conn.execute(
         """
-        SELECT month_year, shortfall_amount
+        SELECT month_year, expected_due, total_contributions, shortfall_amount
         FROM apartment_monthly_balance
         WHERE apartmentId = ?
           AND shortfall_amount > 0
@@ -478,7 +460,10 @@ def reallocate_surplus(
     ).fetchall()
 
     shortfalls = [
-        {"month_year": r["month_year"], "remaining": float(r["shortfall_amount"])}
+        {
+            "month_year": r["month_year"],
+            "remaining": _round_money(max(0.0, float(r["expected_due"]) - float(r["total_contributions"]))),
+        }
         for r in shortfall_rows
     ]
 
@@ -496,12 +481,13 @@ def reallocate_surplus(
             if sf["remaining"] <= 0:
                 continue
 
+            # Capped at sf["remaining"] so target month total_contributions never exceeds expected_due
             alloc = _round_money(min(avail, sf["remaining"]))
             if alloc <= 0:
                 continue
 
             eff_date = transaction_date or pool["anchor_transaction_date"]
-            cur = conn.execute(
+            realloc_cur = conn.execute(
                 """
                 INSERT INTO monthly_activity (
                     activity_type, actor_type, actor_ref, fund_type, project_ref,
@@ -520,7 +506,29 @@ def reallocate_surplus(
                     f"Reallocate surplus from {pool['month_year']} (row {pool['anchor_row_id']}) to {sf['month_year']}",
                 ),
             )
-            created_ids.append(int(cur.lastrowid))
+            realloc_id = int(realloc_cur.lastrowid)
+
+            conn.execute(
+                """
+                INSERT INTO monthly_activity (
+                    activity_type, actor_type, actor_ref, fund_type, project_ref,
+                    transaction_date, month_year, apartmentId,
+                    contribution_amount, expense_amount, reimbursement_due,
+                    reimbursement_paid, reallocated_amount, source_row_id, target_row_id, notes
+                ) VALUES ('contribution', 'process', ?, 'maintenance', NULL, ?, ?, ?, ?, 0.0, 0.0, 0.0, 0.0, ?, NULL, ?)
+                """,
+                (
+                    actor_ref,
+                    eff_date,
+                    sf["month_year"],
+                    apartment_id,
+                    alloc,
+                    realloc_id,
+                    f"Synthetic contribution from surplus reallocation (row {realloc_id})",
+                ),
+            )
+
+            created_ids.append(realloc_id)
             avail = _round_money(avail - alloc)
             sf["remaining"] = _round_money(sf["remaining"] - alloc)
 
